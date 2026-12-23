@@ -13,7 +13,7 @@
    },
    "dependencies": {
       "@napi-rs/canvas": "^1.2.1",
-      "@pury-fi/plugin-sdk": "github:pury-fi/PuryFi-Plugin-SDK#media-censoring",
+      "@pury-fi/plugin-sdk": "git+https://github.com/pury-fi/PuryFi-Plugin-SDK.git#media-censoring",
       "ws": "^8.18.0"
    },
    "devDependencies": {

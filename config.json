@@ -32,7 +32,9 @@
   "debugLogging": false,
   "selectedBodyParts": [
     "MALEGENITALIAEXPOSED",
-    "MALEGENITALIACOVERED"
+    "MALEGENITALIACOVERED",
+    "FEMALEBREASTEXPOSED",
+    "FEMALEBREASTCOVERED"
   ],
   "storageMode": "DISK",
   "maxPoolSize": 10000,
@@ -44,7 +46,7 @@
     ]
   },
   "censorShape": "RECTANGLE",
-  "censorScale": 1,
+  "censorScale": 1.0,
   "censorRounding": 0,
   "censorFeathering": 0,
   "borderWidth": 0,
@@ -54,7 +56,7 @@
   "shadowOffsetX": 0,
   "shadowOffsetY": 0,
   "shadowBlur": 0,
-  "clusterEnabled": true,
+  "clusterEnabled": false,
   "clusterPresetIndex": 0,
   "wordWallEnabled": false,
   "wordWallPresetIndex": 0,
