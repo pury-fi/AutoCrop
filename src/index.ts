@@ -8,6 +8,16 @@ import * as SDK from "@pury-fi/plugin-sdk/websocket";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+   initExtrasFonts,
+   prepareWordWall,
+   compositeWordWallRegion,
+   pickCaptionTextForTarget,
+   compositeCaptionForTarget,
+   resetExtrasVideoCaches,
+   type WordWallPresetConfig,
+   type CaptionPresetConfig,
+} from "./extras-renderer.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +59,7 @@ interface Crop {
 interface PluginSettings {
    port: number;
    hookTimeout: number;
+   debugLogging: boolean;
    selectedBodyParts: string[];
    storageMode: "MEMORY" | "DISK";
    maxPoolSize: number;
@@ -66,6 +77,12 @@ interface PluginSettings {
    shadowOffsetX: number;
    shadowOffsetY: number;
    shadowBlur: number;
+   clusterEnabled: boolean;
+   clusterPresetIndex: number;
+   wordWallEnabled: boolean;
+   wordWallPresetIndex: number;
+   captionEnabled: boolean;
+   captionPresetIndex: number;
    videoConsistency: "TRACKING" | "PER_BODY_PART" | "OFF";
 }
 
@@ -101,6 +118,7 @@ const DEFAULT_CENSOR_MAPPING: Record<string, string[]> = {
 const defaultSettings: PluginSettings = {
    port: 8080,
    hookTimeout: 10000,
+   debugLogging: false,
    selectedBodyParts: [...DEFAULT_CLOTHED_BODY_PARTS],
    storageMode: "MEMORY",
    maxPoolSize: 1000,
@@ -118,6 +136,12 @@ const defaultSettings: PluginSettings = {
    shadowOffsetX: 0,
    shadowOffsetY: 0,
    shadowBlur: 0,
+   clusterEnabled: false,
+   clusterPresetIndex: 0,
+   wordWallEnabled: false,
+   wordWallPresetIndex: 0,
+   captionEnabled: false,
+   captionPresetIndex: 0,
    videoConsistency: "TRACKING",
 };
 
@@ -164,6 +188,56 @@ const LABEL_NAMES: Record<number, string> = {
    25: "HANDEXPOSED",
    26: "SILHOUETTE",
 };
+
+// Body part group index matching PuryFirefox src/common/content.ts (used for clustering only_matching_content)
+const LABEL_BODY_PART_INDEX: Record<number, number> = {
+   0: 8,   // TUMMYEXPOSED
+   1: 8,   // TUMMYCOVERED
+   2: 10,  // BUTTOCKSEXPOSED
+   3: 10,  // BUTTOCKSCOVERED
+   4: 5,   // FEMALEBREASTEXPOSED
+   5: 5,   // FEMALEBREASTCOVERED
+   6: 12,  // FEMALEGENITALIAEXPOSED
+   7: 12,  // FEMALEGENITALIACOVERED
+   8: 13,  // MALEGENITALIACOVERED
+   9: 13,  // MALEGENITALIAEXPOSED
+   10: 6,  // MALEBREASTEXPOSED
+   11: 6,  // MALEBREASTCOVERED
+   12: 0,  // FACEFEMALE
+   13: 1,  // FACEMALE
+   14: 14, // FEETCOVERED
+   15: 14, // FEETEXPOSED
+   16: 4,  // ARMPITSCOVERED
+   17: 4,  // ARMPITSEXPOSED
+   18: 11, // ANUSCOVERED
+   19: 11, // ANUSEXPOSED
+   20: 2,  // EYE
+   21: 3,  // MOUTH
+   22: 7,  // NIPPLECOVERED
+   23: 7,  // NIPPLEEXPOSED
+   24: 9,  // HANDCOVERED
+   25: 9,  // HANDEXPOSED
+   26: 15, // SILHOUETTE
+   27: 15, // FEMALE
+   28: 15, // MALE
+   29: 15, // PERSON
+};
+
+const LABEL_NAME_TO_INDEX: Record<string, number> = Object.fromEntries(
+   Object.entries(LABEL_NAMES).map(([idx, name]) => [name.toUpperCase(), Number(idx)])
+);
+
+function getBodyPartIndex(label: number | string): number | string {
+   if (typeof label === "number") {
+      return LABEL_BODY_PART_INDEX[label] ?? label;
+   }
+   const normalized = String(label).toUpperCase().trim();
+   const idx = LABEL_NAME_TO_INDEX[normalized];
+   if (idx !== undefined && LABEL_BODY_PART_INDEX[idx] !== undefined) {
+      return LABEL_BODY_PART_INDEX[idx];
+   }
+   return normalized;
+}
 
 const ALL_BODY_PART_OPTIONS = [
    { label: "Female Breast (Exposed)", value: "FEMALEBREASTEXPOSED" },
@@ -269,6 +343,7 @@ function loadSettings() {
          settings = {
             port: parseSafeNumber(parsed.port, defaultSettings.port, 1, 65535, true),
             hookTimeout: parseSafeNumber(parsed.hookTimeout, defaultSettings.hookTimeout, 500, 120000, true),
+            debugLogging: Boolean(parsed.debugLogging ?? defaultSettings.debugLogging),
             selectedBodyParts: loadedParts,
             storageMode: parsed.storageMode === "DISK" ? "DISK" : "MEMORY",
             maxPoolSize: parseSafeNumber(parsed.maxPoolSize, defaultSettings.maxPoolSize, 10, 10000, true),
@@ -295,6 +370,12 @@ function loadSettings() {
             shadowOffsetX: parseSafeNumber(parsed.shadowOffsetX, defaultSettings.shadowOffsetX, -100, 100),
             shadowOffsetY: parseSafeNumber(parsed.shadowOffsetY, defaultSettings.shadowOffsetY, -100, 100),
             shadowBlur: parseSafeNumber(parsed.shadowBlur, defaultSettings.shadowBlur, 0, 100),
+            clusterEnabled: Boolean(parsed.clusterEnabled ?? defaultSettings.clusterEnabled),
+            clusterPresetIndex: parseSafeNumber(parsed.clusterPresetIndex, defaultSettings.clusterPresetIndex, 0, 100, true),
+            wordWallEnabled: Boolean(parsed.wordWallEnabled ?? defaultSettings.wordWallEnabled),
+            wordWallPresetIndex: parseSafeNumber(parsed.wordWallPresetIndex, defaultSettings.wordWallPresetIndex, 0, 100, true),
+            captionEnabled: Boolean(parsed.captionEnabled ?? defaultSettings.captionEnabled),
+            captionPresetIndex: parseSafeNumber(parsed.captionPresetIndex, defaultSettings.captionPresetIndex, 0, 100, true),
             videoConsistency:
                parsed.videoConsistency === "PER_BODY_PART" || parsed.videoConsistency === "OFF"
                   ? parsed.videoConsistency
@@ -338,8 +419,15 @@ function saveSettings() {
          "//   censorFeathering: 0 (%)",
          "//   borderWidth: 0 (px)",
          "//   borderColor: \"#FFFFFF\" (hex)",
+         "//   clusterEnabled: false (use PuryFi Clustering when globally active)",
+         "//   clusterPresetIndex: 0 (index of the PuryFi Clustering preset)",
+         "//   wordWallEnabled: false (use PuryFi Word Wall when globally active)",
+         "//   wordWallPresetIndex: 0 (index of the PuryFi Word Wall preset)",
+         "//   captionEnabled: false (use PuryFi Captions when globally active)",
+         "//   captionPresetIndex: 0 (index of the PuryFi Caption preset)",
          "//   videoConsistency: \"TRACKING\" | \"PER_BODY_PART\" | \"OFF\"",
          "//   hookTimeout: 10000 (ms timeout for frame/image processing)",
+         "//   debugLogging: false (enable verbose per-frame/image hook debug logs)",
          "// =============================================================================",
          "",
       ].join("\n");
@@ -696,6 +784,7 @@ interface VideoTrack {
    crop: Crop;
    box: { x: number; y: number; w: number; h: number };
    label: number | string;
+   captionText?: string;
    lastSeenTime: number;
 }
 
@@ -703,6 +792,8 @@ let trackedVideoCrops: VideoTrack[] = [];
 let nextTrackId = 1;
 let lastVideoFrameTimestamp = 0;
 const pickedBodyPartCrops = new Map<string, { crop: Crop; lastSeenTime: number }>();
+let reverseBackgroundCrop: { crop: Crop; lastSeenTime: number } | null = null;
+const cachedCensorExtras: SDK.MediaCensorExtras = {};
 
 function normalizeLabelKey(label: any): string {
    if (label === undefined || label === null) return "";
@@ -744,6 +835,8 @@ function calculateDistanceSq(
 function resetVideoTracking() {
    trackedVideoCrops = [];
    pickedBodyPartCrops.clear();
+   reverseBackgroundCrop = null;
+   resetExtrasVideoCaches();
 }
 
 function invertBoxRegion(
@@ -1029,6 +1122,452 @@ function computeShapeAlpha(
    return computeHermiteFade(signedDist, featheringPx);
 }
 
+interface PixelDetection {
+   x: number;
+   y: number;
+   w: number;
+   h: number;
+   label: number | string;
+   score: number;
+}
+
+interface CensorRenderTarget {
+   cx: number;
+   cy: number;
+   w: number;
+   h: number;
+   theta: number;
+   primaryLabel: number | string;
+   candidateLabels: (number | string)[];
+}
+
+function getActiveClusteringPreset(metadata: any): SDK.ClusteringExtraPreset | null {
+   if (!settings.clusterEnabled) return null;
+   const clustering = metadata?.censorExtras?.clustering;
+   if (!clustering || !clustering.enabled || !Array.isArray(clustering.presets)) {
+      return null;
+   }
+   const direct = clustering.presets[settings.clusterPresetIndex];
+   if (direct && typeof direct === "object") {
+      return direct;
+   }
+   return clustering.presets.find((p: any) => p != null && typeof p === "object") ?? null;
+}
+
+function getActiveWordWallPreset(): { index: number; name: string; config: WordWallPresetConfig } | null {
+   if (!settings.wordWallEnabled) return null;
+   const ww = cachedCensorExtras.wordWall;
+   if (!ww || !ww.enabled || !Array.isArray(ww.presets)) return null;
+   const direct = ww.presets[settings.wordWallPresetIndex];
+   if (direct && typeof direct === "object") {
+      return { index: direct.index, name: direct.name, config: (direct.config ?? {}) as WordWallPresetConfig };
+   }
+   const fallback = ww.presets.find((p) => p != null && typeof p === "object");
+   if (fallback) {
+      return { index: fallback.index, name: fallback.name, config: (fallback.config ?? {}) as WordWallPresetConfig };
+   }
+   return null;
+}
+
+function getActiveCaptionPreset(): { index: number; name: string; config: CaptionPresetConfig } | null {
+   if (!settings.captionEnabled) return null;
+   const cap = cachedCensorExtras.caption;
+   if (!cap || !cap.enabled || !Array.isArray(cap.presets)) return null;
+   const direct = cap.presets[settings.captionPresetIndex];
+   if (direct && typeof direct === "object") {
+      return { index: direct.index, name: direct.name, config: (direct.config ?? {}) as CaptionPresetConfig };
+   }
+   const fallback = cap.presets.find((p) => p != null && typeof p === "object");
+   if (fallback) {
+      return { index: fallback.index, name: fallback.name, config: (fallback.config ?? {}) as CaptionPresetConfig };
+   }
+   return null;
+}
+
+function isReverseModeActive(metadata: any, filteredCount: number, rawCount: number): boolean {
+   const rev = metadata?.censorExtras?.reverseMode;
+   if (!rev || !rev.enabled) return false;
+   if (rev.mode === 0) return true; // AllImages
+   if (rev.mode === 1) return rawCount > 0; // AllImagesWithContent
+   if (rev.mode === 2) return filteredCount > 0; // AllImagesWithContentToCensor
+   return false;
+}
+
+function getLabelNumericIndex(label: number | string): number | null {
+   if (typeof label === "number") return label;
+   const normalized = String(label).toUpperCase().trim();
+   if (LABEL_NAME_TO_INDEX[normalized] !== undefined) {
+      return LABEL_NAME_TO_INDEX[normalized];
+   }
+   const parsed = Number(normalized);
+   return Number.isInteger(parsed) ? parsed : null;
+}
+
+function findAnyPoolCrop(targetW: number, targetH: number): Crop | null {
+   if (cropPool.length === 0 || targetW <= 0 || targetH <= 0) return null;
+   const mapped = findBestCropCandidate(targetW, targetH, undefined);
+   if (mapped) return mapped;
+
+   const targetAspect = targetW / targetH;
+   const scored = cropPool.map((crop) => ({
+      crop,
+      diff: Math.abs(Math.log(crop.aspectRatio / targetAspect)),
+   }));
+   scored.sort((a, b) => a.diff - b.diff);
+   const count = Math.min(TOP_K_CANDIDATES, scored.length);
+   const top = scored.slice(0, count);
+   return top[Math.floor(Math.random() * top.length)].crop;
+}
+
+function rectsIntersect(
+   a: { left: number; top: number; right: number; bottom: number },
+   b: { left: number; top: number; right: number; bottom: number }
+): boolean {
+   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+function clusterDetections(
+   detections: PixelDetection[],
+   scale: number,
+   maxDistance: number,
+   onlyMatchingContent: boolean
+): PixelDetection[][] {
+   const remaining = [...detections];
+   const clusterRects = remaining.map((d) => {
+      const cx = d.x + d.w / 2;
+      const cy = d.y + d.h / 2;
+      const sw = d.w * scale;
+      const sh = d.h * scale;
+      const extraRange = ((d.w + d.h) / 2) * maxDistance;
+      const halfW = (sw + extraRange) / 2;
+      const halfH = (sh + extraRange) / 2;
+      return {
+         left: Math.round(cx - halfW),
+         top: Math.round(cy - halfH),
+         right: Math.round(cx + halfW),
+         bottom: Math.round(cy + halfH),
+      };
+   });
+
+   function findIntersecting(
+      entry: PixelDetection,
+      rect: { left: number; top: number; right: number; bottom: number }
+   ): PixelDetection[] {
+      const entryBodyPart = getBodyPartIndex(entry.label);
+      const entriesToMerge: PixelDetection[] = [];
+      const rectsToMerge: { left: number; top: number; right: number; bottom: number }[] = [];
+
+      for (let i = remaining.length - 1; i >= 0; i--) {
+         const otherRect = clusterRects[i];
+         if (
+            (onlyMatchingContent && entryBodyPart !== getBodyPartIndex(remaining[i].label)) ||
+            !rectsIntersect(rect, otherRect)
+         ) {
+            continue;
+         }
+         entriesToMerge.push(remaining.splice(i, 1)[0]);
+         rectsToMerge.push(clusterRects.splice(i, 1)[0]);
+      }
+
+      for (let i = entriesToMerge.length - 1; i >= 0; i--) {
+         const nested = findIntersecting(entriesToMerge[i], rectsToMerge[i]);
+         for (const n of nested) {
+            entriesToMerge.push(n);
+         }
+      }
+
+      return entriesToMerge;
+   }
+
+   const output: PixelDetection[][] = [];
+   while (remaining.length > 0) {
+      const entry = remaining.shift()!;
+      const clusterRect = clusterRects.shift()!;
+      const merged = findIntersecting(entry, clusterRect);
+      merged.push(entry);
+      output.push(merged);
+   }
+
+   return output;
+}
+
+function standardDev(values: number[]): number {
+   const n = values.length;
+   if (n === 0) return 0;
+   let sum = 0;
+   for (let i = 0; i < n; i++) sum += values[i];
+   const mean = sum / n;
+   let variance = 0;
+   for (let i = 0; i < n; i++) {
+      const d = values[i] - mean;
+      variance += d * d;
+   }
+   return Math.sqrt(variance / n);
+}
+
+function bestFitLine(
+   xValuesIn: number[],
+   yValuesIn: number[]
+): { point: { x: number; y: number }; slope: number } {
+   let xValues = xValuesIn;
+   let yValues = yValuesIn;
+   const greaterYDev = standardDev(xValues) < standardDev(yValues);
+   if (greaterYDev) {
+      const tmp = xValues;
+      xValues = yValues;
+      yValues = tmp;
+   }
+
+   const n = xValues.length;
+   let sumX = 0;
+   let sumY = 0;
+   let sumXY = 0;
+   let sumXX = 0;
+
+   for (let i = 0; i < n; i++) {
+      const x = xValues[i];
+      const y = yValues[i];
+      sumX += x;
+      sumY += y;
+      sumXX += x * x;
+      sumXY += x * y;
+   }
+
+   const denominator = n * sumXX - sumX * sumX;
+   if (denominator === 0) {
+      return {
+         point: { x: xValuesIn[0], y: yValuesIn[0] },
+         slope: greaterYDev ? Infinity : 0,
+      };
+   }
+
+   const m = (n * sumXY - sumX * sumY) / denominator;
+   const b = sumY / n - (m * sumX) / n;
+
+   if (greaterYDev) {
+      return {
+         point: { x: xValues[0] * m + b, y: xValues[0] },
+         slope: m === 0 ? Infinity : 1.0 / m,
+      };
+   }
+   return {
+      point: { x: xValues[0], y: xValues[0] * m + b },
+      slope: m,
+   };
+}
+
+function cornerIntersectionsWithEllipse(
+   h: number,
+   k: number,
+   a: number,
+   b: number,
+   m: number
+): [{ x: number; y: number }, { x: number; y: number }] {
+   const d = a / b;
+   const signM = m < 0 ? -1 : 1;
+   const c = signM - m * d;
+
+   const A = 1.0 / (d * d) + m * m;
+   const B = 2.0 * m * c;
+   const C = c * c - 1.0;
+
+   const disc = Math.max(0, B * B - 4.0 * A * C);
+   let x = (-B + Math.sqrt(disc)) / (2.0 * A);
+   let y = m * x + c;
+   const n = b * -signM;
+   x *= n;
+   y *= n;
+
+   return [
+      { x: h + x, y: k + y },
+      { x: h - x, y: k - y },
+   ];
+}
+
+function radialDist(a: number, b: number, theta: number): number {
+   const sinT = Math.sin(theta);
+   const cosT = Math.cos(theta);
+   return Math.sqrt((a * a * b * b) / (a * a * sinT * sinT + b * b * cosT * cosT));
+}
+
+function buildClusterRenderTarget(
+   cluster: PixelDetection[],
+   censorScale: number,
+   effectiveShape: "RECTANGLE" | "CIRCLE" | "ELLIPSE" | "HEART",
+   useRotation: boolean
+): CensorRenderTarget {
+   // Sort descending by box area so primary label represents the dominant detection
+   const sorted = [...cluster].sort((a, b) => b.w * b.h - a.w * a.h);
+   const seenLabels = new Set<string>();
+   const candidateLabels: (number | string)[] = [];
+   for (const d of sorted) {
+      const key = normalizeLabelKey(d.label);
+      if (!seenLabels.has(key)) {
+         seenLabels.add(key);
+         candidateLabels.push(d.label);
+      }
+   }
+   const primaryLabel = sorted[0].label;
+
+   // Single box or non-rotated cluster: merge axis-aligned bounding box then scale
+   if (cluster.length === 1 || !useRotation) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const d of cluster) {
+         if (d.x < minX) minX = d.x;
+         if (d.y < minY) minY = d.y;
+         if (d.x + d.w > maxX) maxX = d.x + d.w;
+         if (d.y + d.h > maxY) maxY = d.y + d.h;
+      }
+
+      const rawW = maxX - minX;
+      const rawH = maxY - minY;
+      const cx = minX + rawW / 2;
+      const cy = minY + rawH / 2;
+
+      let baseW = rawW;
+      let baseH = rawH;
+      if (effectiveShape === "CIRCLE" || effectiveShape === "HEART") {
+         const rwh = (rawW + rawH) / 2;
+         baseW = rwh;
+         baseH = rwh;
+      }
+
+      return {
+         cx,
+         cy,
+         w: baseW * censorScale,
+         h: baseH * censorScale,
+         theta: 0,
+         primaryLabel,
+         candidateLabels,
+      };
+   }
+
+   // Rotated cluster (matching PuryFi shape.rs create_shaped_censoring_params_rotated_entry)
+   const scaledRects = cluster.map((d) => {
+      const cx = d.x + d.w / 2;
+      const cy = d.y + d.h / 2;
+      const sw = d.w * censorScale;
+      const sh = d.h * censorScale;
+      return {
+         x: cx - sw / 2,
+         y: cy - sh / 2,
+         w: sw,
+         h: sh,
+         cx,
+         cy,
+         right: cx + sw / 2,
+         bottom: cy + sh / 2,
+      };
+   });
+
+   const line = bestFitLine(
+      scaledRects.map((r) => r.cx),
+      scaledRects.map((r) => r.cy)
+   );
+   const point = { x: line.point.x, y: line.point.y };
+   const slope = line.slope;
+
+   let cx: number;
+   let cy: number;
+   let w: number;
+   let h: number;
+   let theta: number;
+
+   if (slope === 0 || !Number.isFinite(slope)) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const r of scaledRects) {
+         if (r.x < minX) minX = r.x;
+         if (r.y < minY) minY = r.y;
+         if (r.right > maxX) maxX = r.right;
+         if (r.bottom > maxY) maxY = r.bottom;
+      }
+      cx = (minX + maxX) / 2;
+      cy = (minY + maxY) / 2;
+      w = maxX - minX;
+      h = maxY - minY;
+      theta = 0;
+   } else {
+      const yIntercept = slope * point.x - point.y;
+      const denominator = Math.sqrt(slope * slope + 1.0);
+      theta = Math.atan(slope);
+
+      let leftmost = Infinity;
+      let rightmost = -Infinity;
+      for (const r of scaledRects) {
+         const [p1, p2] = cornerIntersectionsWithEllipse(r.cx, r.cy, r.w / 2, r.h / 2, -slope);
+         const left = (-slope * p1.x + p1.y + yIntercept) / denominator;
+         const right = (-slope * p2.x + p2.y + yIntercept) / denominator;
+         if (left < leftmost) leftmost = left;
+         if (right > rightmost) rightmost = right;
+      }
+
+      h = rightmost - leftmost;
+      point.x -= Math.sin(theta) * ((rightmost + leftmost) / 2.0);
+      point.y += Math.cos(theta) * ((rightmost + leftmost) / 2.0);
+
+      const invSlope = 1.0 / slope;
+      const invYIntercept = -invSlope * point.x - point.y;
+      const invDenominator = Math.sqrt(invSlope * invSlope + 1.0);
+      let furthermostNeg = Infinity;
+      let furthermostPos = -Infinity;
+      for (const r of scaledRects) {
+         const rDist = radialDist(r.w / 2, r.h / 2, theta);
+         const centerDist = (invSlope * r.cx + r.cy + invYIntercept) / invDenominator;
+         if (centerDist - rDist < furthermostNeg) furthermostNeg = centerDist - rDist;
+         if (centerDist + rDist > furthermostPos) furthermostPos = centerDist + rDist;
+      }
+
+      w = furthermostPos - furthermostNeg;
+      const signSlope = slope < 0 ? -1 : 1;
+      furthermostPos *= signSlope;
+      furthermostNeg *= signSlope;
+
+      const posX = point.x + Math.cos(theta) * furthermostPos;
+      const posY = point.y + Math.sin(theta) * furthermostPos;
+      const negX = point.x + Math.cos(theta) * furthermostNeg;
+      const negY = point.y + Math.sin(theta) * furthermostNeg;
+
+      cx = (negX + posX) / 2.0;
+      cy = (negY + posY) / 2.0;
+
+      // Keep crop orientation upright (theta within [-PI/4, PI/4]) while covering the exact same rotated rect
+      if (theta > Math.PI / 4) {
+         const tmp = w;
+         w = h;
+         h = tmp;
+         theta -= Math.PI / 2;
+      } else if (theta < -Math.PI / 4) {
+         const tmp = w;
+         w = h;
+         h = tmp;
+         theta += Math.PI / 2;
+      }
+   }
+
+   if (effectiveShape === "HEART" || effectiveShape === "CIRCLE") {
+      const maxDim = Math.max(w, h);
+      w = maxDim;
+      h = maxDim;
+   }
+
+   return {
+      cx,
+      cy,
+      w: Math.max(1, w),
+      h: Math.max(1, h),
+      theta,
+      primaryLabel,
+      candidateLabels,
+   };
+}
+
 function blitCropAspectPreserved(
    targetImage: Uint8Array,
    imgW: number,
@@ -1051,7 +1590,8 @@ function blitCropAspectPreserved(
    shadowColorRgba = { r: 0, g: 0, b: 0, a: 0.5 },
    shadowOffsetX = 0,
    shadowOffsetY = 0,
-   shadowBlurPx = 0
+   shadowBlurPx = 0,
+   rotationRad = 0
 ) {
    const srcW = crop.width;
    const srcH = crop.height;
@@ -1076,17 +1616,38 @@ function blitCropAspectPreserved(
    const hasShadow = (shadowSizePx > 0 || shadowOffsetX !== 0 || shadowOffsetY !== 0 || shadowBlurPx > 0) && shadowColorRgba.a > 0;
    const totalShadowBlur = shadowBlurPx + featheringPx;
 
+   const isRotated = Math.abs(rotationRad) > 1e-4;
+   const cosT = isRotated ? Math.cos(rotationRad) : 1;
+   const sinT = isRotated ? Math.sin(rotationRad) : 0;
+   const halfW = baseW / 2;
+   const halfH = baseH / 2;
+   const centerX = baseX + halfW;
+   const centerY = baseY + halfH;
+
    for (let dstY = startY; dstY < endY; dstY++) {
       if (dstY < 0 || dstY >= imgH) continue;
-      const relY = dstY - baseY;
-      const srcY = Math.max(0, Math.min(srcH - 1, Math.floor(srcStartY + relY / scale)));
+      const unrotRelY = dstY - baseY;
+      const unrotSrcY = isRotated
+         ? 0
+         : Math.max(0, Math.min(srcH - 1, Math.floor(srcStartY + unrotRelY / scale)));
+      const dyCenter = dstY - centerY;
 
       for (let dstX = startX; dstX < endX; dstX++) {
          if (dstX < 0 || dstX >= imgW) continue;
-         const relX = dstX - baseX;
 
-         // Foreground shape distance
-         const signedDist = computeShapeDistance(dstX, dstY, baseX, baseY, baseW, baseH, shape, roundingPx);
+         let relX: number;
+         let relY: number;
+         if (isRotated) {
+            const dxCenter = dstX - centerX;
+            relX = dxCenter * cosT + dyCenter * sinT + halfW;
+            relY = -dxCenter * sinT + dyCenter * cosT + halfH;
+         } else {
+            relX = dstX - baseX;
+            relY = unrotRelY;
+         }
+
+         // Foreground shape distance in local [0..baseW] x [0..baseH] space
+         const signedDist = computeShapeDistance(relX, relY, 0, 0, baseW, baseH, shape, roundingPx);
 
          let aOuter = 0;
          let wCrop = 0;
@@ -1108,11 +1669,22 @@ function blitCropAspectPreserved(
          // Shadow computation behind the shape
          let shadowAlpha = 0;
          if (hasShadow) {
+            let sRelX: number;
+            let sRelY: number;
+            if (isRotated) {
+               const sDx = dstX - shadowOffsetX - centerX;
+               const sDy = dstY - shadowOffsetY - centerY;
+               sRelX = sDx * cosT + sDy * sinT + halfW;
+               sRelY = -sDx * sinT + sDy * cosT + halfH;
+            } else {
+               sRelX = dstX - shadowOffsetX - baseX;
+               sRelY = dstY - shadowOffsetY - baseY;
+            }
             const shadowBaseDist = computeShapeDistance(
-               dstX - shadowOffsetX,
-               dstY - shadowOffsetY,
-               baseX,
-               baseY,
+               sRelX,
+               sRelY,
+               0,
+               0,
                baseW,
                baseH,
                shape,
@@ -1133,6 +1705,9 @@ function blitCropAspectPreserved(
 
          if (wCrop >= 1.0) {
             const srcX = Math.max(0, Math.min(srcW - 1, Math.floor(srcStartX + relX / scale)));
+            const srcY = isRotated
+               ? Math.max(0, Math.min(srcH - 1, Math.floor(srcStartY + relY / scale)))
+               : unrotSrcY;
             const srcIdx = (srcY * srcW + srcX) * 4;
             targetImage[dstIdx + 0] = crop.pixels[srcIdx + 0];
             targetImage[dstIdx + 1] = crop.pixels[srcIdx + 1];
@@ -1142,6 +1717,9 @@ function blitCropAspectPreserved(
             let cropR = 0, cropG = 0, cropB = 0;
             if (wCrop > 0) {
                const srcX = Math.max(0, Math.min(srcW - 1, Math.floor(srcStartX + relX / scale)));
+               const srcY = isRotated
+                  ? Math.max(0, Math.min(srcH - 1, Math.floor(srcStartY + relY / scale)))
+                  : unrotSrcY;
                const srcIdx = (srcY * srcW + srcX) * 4;
                cropR = crop.pixels[srcIdx + 0];
                cropG = crop.pixels[srcIdx + 1];
@@ -1172,7 +1750,186 @@ function blitCropAspectPreserved(
    }
 }
 
+function drawShapeBorderOnly(
+   targetImage: Uint8Array,
+   imgW: number,
+   imgH: number,
+   startX: number,
+   startY: number,
+   endX: number,
+   endY: number,
+   baseX: number,
+   baseY: number,
+   baseW: number,
+   baseH: number,
+   shape: "RECTANGLE" | "CIRCLE" | "ELLIPSE" | "HEART",
+   roundingPx: number,
+   featheringPx: number,
+   borderWidthPx: number,
+   borderColorRgba: { r: number; g: number; b: number; a: number },
+   rotationRad = 0
+) {
+   if (borderWidthPx <= 0 || borderColorRgba.a <= 0) return;
+
+   const isRotated = Math.abs(rotationRad) > 1e-4;
+   const cosT = isRotated ? Math.cos(rotationRad) : 1;
+   const sinT = isRotated ? Math.sin(rotationRad) : 0;
+   const halfW = baseW / 2;
+   const halfH = baseH / 2;
+   const centerX = baseX + halfW;
+   const centerY = baseY + halfH;
+
+   for (let dstY = startY; dstY < endY; dstY++) {
+      if (dstY < 0 || dstY >= imgH) continue;
+      const dyCenter = dstY - centerY;
+      const unrotRelY = dstY - baseY;
+
+      for (let dstX = startX; dstX < endX; dstX++) {
+         if (dstX < 0 || dstX >= imgW) continue;
+         let relX: number;
+         let relY: number;
+         if (isRotated) {
+            const dxCenter = dstX - centerX;
+            relX = dxCenter * cosT + dyCenter * sinT + halfW;
+            relY = -dxCenter * sinT + dyCenter * cosT + halfH;
+         } else {
+            relX = dstX - baseX;
+            relY = unrotRelY;
+         }
+
+         const signedDist = computeShapeDistance(relX, relY, 0, 0, baseW, baseH, shape, roundingPx);
+         const aOuter = computeHermiteFade(signedDist, featheringPx);
+         if (aOuter <= 0) continue;
+         const aInner = computeHermiteFade(signedDist - borderWidthPx, featheringPx);
+         const wBorder = Math.max(0, aOuter - aInner) * borderColorRgba.a;
+         if (wBorder <= 0) continue;
+
+         const dstIdx = (dstY * imgW + dstX) * 4;
+         const inv = 1.0 - wBorder;
+         targetImage[dstIdx + 0] = Math.round(targetImage[dstIdx + 0] * inv + borderColorRgba.r * wBorder);
+         targetImage[dstIdx + 1] = Math.round(targetImage[dstIdx + 1] * inv + borderColorRgba.g * wBorder);
+         targetImage[dstIdx + 2] = Math.round(targetImage[dstIdx + 2] * inv + borderColorRgba.b * wBorder);
+         targetImage[dstIdx + 3] = 255;
+      }
+   }
+}
+
+function cutoutReverseShape(
+   targetImage: Uint8Array,
+   originalImage: Uint8Array,
+   imgW: number,
+   imgH: number,
+   startX: number,
+   startY: number,
+   endX: number,
+   endY: number,
+   baseX: number,
+   baseY: number,
+   baseW: number,
+   baseH: number,
+   shape: "RECTANGLE" | "CIRCLE" | "ELLIPSE" | "HEART",
+   roundingPx: number,
+   featheringPx: number,
+   borderWidthPx: number,
+   borderColorRgba: { r: number; g: number; b: number; a: number },
+   shadowSizePx: number,
+   shadowColorRgba: { r: number; g: number; b: number; a: number },
+   shadowOffsetX: number,
+   shadowOffsetY: number,
+   shadowBlurPx: number,
+   rotationRad = 0
+) {
+   const isRotated = Math.abs(rotationRad) > 1e-4;
+   const cosT = isRotated ? Math.cos(rotationRad) : 1;
+   const sinT = isRotated ? Math.sin(rotationRad) : 0;
+   const halfW = baseW / 2;
+   const halfH = baseH / 2;
+   const centerX = baseX + halfW;
+   const centerY = baseY + halfH;
+   const hasBorder = borderWidthPx > 0 && borderColorRgba.a > 0;
+   const hasShadow =
+      (shadowSizePx > 0 || shadowOffsetX !== 0 || shadowOffsetY !== 0 || shadowBlurPx > 0) &&
+      shadowColorRgba.a > 0;
+   const totalShadowBlur = shadowBlurPx + featheringPx;
+
+   for (let dstY = startY; dstY < endY; dstY++) {
+      if (dstY < 0 || dstY >= imgH) continue;
+      const dyCenter = dstY - centerY;
+      const unrotRelY = dstY - baseY;
+
+      for (let dstX = startX; dstX < endX; dstX++) {
+         if (dstX < 0 || dstX >= imgW) continue;
+         let relX: number;
+         let relY: number;
+         if (isRotated) {
+            const dxCenter = dstX - centerX;
+            relX = dxCenter * cosT + dyCenter * sinT + halfW;
+            relY = -dxCenter * sinT + dyCenter * cosT + halfH;
+         } else {
+            relX = dstX - baseX;
+            relY = unrotRelY;
+         }
+
+         const signedDist = computeShapeDistance(relX, relY, 0, 0, baseW, baseH, shape, roundingPx);
+         const aCutout = computeHermiteFade(signedDist, featheringPx);
+
+         let wBorder = 0;
+         if (hasBorder) {
+            const aInner = computeHermiteFade(signedDist - borderWidthPx, featheringPx);
+            wBorder = Math.max(0, aCutout - aInner) * borderColorRgba.a;
+         }
+
+         if (aCutout <= 0 && wBorder <= 0) continue;
+
+         const dstIdx = (dstY * imgW + dstX) * 4;
+
+         // Restore original uncensored pixels inside the cutout shape
+         let outR = targetImage[dstIdx + 0] * (1.0 - aCutout) + originalImage[dstIdx + 0] * aCutout;
+         let outG = targetImage[dstIdx + 1] * (1.0 - aCutout) + originalImage[dstIdx + 1] * aCutout;
+         let outB = targetImage[dstIdx + 2] * (1.0 - aCutout) + originalImage[dstIdx + 2] * aCutout;
+
+         // Inner shadow cast onto the revealed window along the cutout edge
+         if (hasShadow && aCutout > 0) {
+            let sRelX: number;
+            let sRelY: number;
+            if (isRotated) {
+               const sDx = dstX - shadowOffsetX - centerX;
+               const sDy = dstY - shadowOffsetY - centerY;
+               sRelX = sDx * cosT + sDy * sinT + halfW;
+               sRelY = -sDx * sinT + sDy * cosT + halfH;
+            } else {
+               sRelX = dstX - shadowOffsetX - baseX;
+               sRelY = dstY - shadowOffsetY - baseY;
+            }
+            const sDist = computeShapeDistance(sRelX, sRelY, 0, 0, baseW, baseH, shape, roundingPx);
+            const innerClear = computeHermiteFade(sDist - (shadowSizePx + borderWidthPx), totalShadowBlur);
+            const innerShadowAlpha = Math.max(0, 1.0 - innerClear) * aCutout * shadowColorRgba.a;
+            if (innerShadowAlpha > 0) {
+               const invS = 1.0 - innerShadowAlpha;
+               outR = outR * invS + shadowColorRgba.r * innerShadowAlpha;
+               outG = outG * invS + shadowColorRgba.g * innerShadowAlpha;
+               outB = outB * invS + shadowColorRgba.b * innerShadowAlpha;
+            }
+         }
+
+         // Border on top of the cutout rim
+         if (wBorder > 0) {
+            const invB = 1.0 - wBorder;
+            outR = outR * invB + borderColorRgba.r * wBorder;
+            outG = outG * invB + borderColorRgba.g * wBorder;
+            outB = outB * invB + borderColorRgba.b * wBorder;
+         }
+
+         targetImage[dstIdx + 0] = Math.round(outR);
+         targetImage[dstIdx + 1] = Math.round(outG);
+         targetImage[dstIdx + 2] = Math.round(outB);
+         targetImage[dstIdx + 3] = 255;
+      }
+   }
+}
+
 // Load initial settings and crops on startup
+initExtrasFonts();
 loadSettings();
 if (settings.storageMode === "DISK") {
    loadCropsFromDisk();
@@ -1299,6 +2056,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 500,
             step: 5,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "%",
             colSpan: 2,
@@ -1328,6 +2086,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "%",
             colSpan: 2,
@@ -1342,6 +2101,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "px",
             colSpan: 2,
@@ -1365,6 +2125,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "px",
             colSpan: 2,
@@ -1388,6 +2149,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "px",
             colSpan: 2,
@@ -1402,6 +2164,7 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "px",
             colSpan: 2,
@@ -1416,10 +2179,62 @@ const buildConfiguration = (): SDK.PluginConfiguration => {
             max: 100,
             step: 1,
             precision: 0,
+            integral: true,
             allowWheel: true,
             units: "px",
             colSpan: 2,
          },
+      },
+      clusterEnabled: {
+         name: "Clustering",
+         type: "boolean",
+         value: settings.clusterEnabled,
+         colSpan: 2,
+         description: "Merge nearby detected boxes using the selected PuryFi Clustering preset (requires global Clustering to be enabled in Censor Extras).",
+      },
+      clusterPresetIndex: {
+         name: "Clustering Preset",
+         type: "select",
+         value: settings.clusterPresetIndex,
+         colSpan: 2,
+         optionsSource: "clusteringPresets",
+         dependsOn: { clusterEnabled: true },
+         options: [{ label: "Default", value: 0 }],
+         description: "Select which PuryFi Clustering preset to apply when Clustering is active.",
+      },
+      wordWallEnabled: {
+         name: "Word Wall",
+         type: "boolean",
+         value: settings.wordWallEnabled,
+         colSpan: 2,
+         description: "Overlay PuryFi Word Wall text inside censored regions (requires global Word Wall to be enabled in Censor Extras).",
+      },
+      wordWallPresetIndex: {
+         name: "Word Wall Preset",
+         type: "select",
+         value: settings.wordWallPresetIndex,
+         colSpan: 2,
+         optionsSource: "wordWallPresets",
+         dependsOn: { wordWallEnabled: true },
+         options: [{ label: "Default", value: 0 }],
+         description: "Select which PuryFi Word Wall preset to apply when Word Wall is active.",
+      },
+      captionEnabled: {
+         name: "Captions",
+         type: "boolean",
+         value: settings.captionEnabled,
+         colSpan: 2,
+         description: "Draw PuryFi Captions over censored boxes (requires global Captions to be enabled in Censor Extras).",
+      },
+      captionPresetIndex: {
+         name: "Caption Preset",
+         type: "select",
+         value: settings.captionPresetIndex,
+         colSpan: 2,
+         optionsSource: "captionPresets",
+         dependsOn: { captionEnabled: true },
+         options: [{ label: "Default", value: 0 }],
+         description: "Select which PuryFi Caption preset to apply when Captions are active.",
       },
       videoConsistency: {
          name: "Video Stabilization",
@@ -1563,6 +2378,7 @@ server.on("connection", (connection) => {
                      onlyIfObjectsDetected: true,
                      timeout: settings.hookTimeout,
                      targets: ["image", "video"],
+                     extras: ["wordWall", "caption"],
                      onlyWhenModeActive: {
                         image: false,
                         video: true,
@@ -1680,6 +2496,60 @@ server.on("connection", (connection) => {
             }
          }
 
+         if (payload.configuration?.clusterEnabled !== undefined) {
+            const val = Boolean(payload.configuration.clusterEnabled.value);
+            if (val !== settings.clusterEnabled) {
+               settings.clusterEnabled = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+
+         if (payload.configuration?.clusterPresetIndex !== undefined) {
+            const val = parseSafeNumber(payload.configuration.clusterPresetIndex.value, settings.clusterPresetIndex, 0, 100, true);
+            if (val !== settings.clusterPresetIndex) {
+               settings.clusterPresetIndex = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+
+         if (payload.configuration?.wordWallEnabled !== undefined) {
+            const val = Boolean(payload.configuration.wordWallEnabled.value);
+            if (val !== settings.wordWallEnabled) {
+               settings.wordWallEnabled = val;
+               resetExtrasVideoCaches();
+               settingsChanged = true;
+            }
+         }
+
+         if (payload.configuration?.wordWallPresetIndex !== undefined) {
+            const val = parseSafeNumber(payload.configuration.wordWallPresetIndex.value, settings.wordWallPresetIndex, 0, 100, true);
+            if (val !== settings.wordWallPresetIndex) {
+               settings.wordWallPresetIndex = val;
+               resetExtrasVideoCaches();
+               settingsChanged = true;
+            }
+         }
+
+         if (payload.configuration?.captionEnabled !== undefined) {
+            const val = Boolean(payload.configuration.captionEnabled.value);
+            if (val !== settings.captionEnabled) {
+               settings.captionEnabled = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+
+         if (payload.configuration?.captionPresetIndex !== undefined) {
+            const val = parseSafeNumber(payload.configuration.captionPresetIndex.value, settings.captionPresetIndex, 0, 100, true);
+            if (val !== settings.captionPresetIndex) {
+               settings.captionPresetIndex = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+
          if (payload.configuration?.videoConsistency) {
             const val = String(payload.configuration.videoConsistency.value).toUpperCase();
             if (val === "TRACKING" || val === "PER_BODY_PART" || val === "OFF") {
@@ -1726,6 +2596,12 @@ server.on("connection", (connection) => {
                shadowOffsetX: settings.shadowOffsetX,
                shadowOffsetY: settings.shadowOffsetY,
                shadowBlur: settings.shadowBlur,
+               clusterEnabled: settings.clusterEnabled,
+               clusterPresetIndex: settings.clusterPresetIndex,
+               wordWallEnabled: settings.wordWallEnabled,
+               wordWallPresetIndex: settings.wordWallPresetIndex,
+               captionEnabled: settings.captionEnabled,
+               captionPresetIndex: settings.captionPresetIndex,
                videoConsistency: settings.videoConsistency,
                selectedBodyParts: settings.selectedBodyParts,
                censorMapping: settings.censorMapping,
@@ -1870,6 +2746,51 @@ server.on("connection", (connection) => {
                settingsChanged = true;
             }
          }
+         if (typeof imported.clusterEnabled === "boolean") {
+            if (imported.clusterEnabled !== settings.clusterEnabled) {
+               settings.clusterEnabled = imported.clusterEnabled;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+         if (typeof imported.clusterPresetIndex === "number") {
+            const val = parseSafeNumber(imported.clusterPresetIndex, settings.clusterPresetIndex, 0, 100, true);
+            if (val !== settings.clusterPresetIndex) {
+               settings.clusterPresetIndex = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+         if (typeof imported.wordWallEnabled === "boolean") {
+            if (imported.wordWallEnabled !== settings.wordWallEnabled) {
+               settings.wordWallEnabled = imported.wordWallEnabled;
+               resetExtrasVideoCaches();
+               settingsChanged = true;
+            }
+         }
+         if (typeof imported.wordWallPresetIndex === "number") {
+            const val = parseSafeNumber(imported.wordWallPresetIndex, settings.wordWallPresetIndex, 0, 100, true);
+            if (val !== settings.wordWallPresetIndex) {
+               settings.wordWallPresetIndex = val;
+               resetExtrasVideoCaches();
+               settingsChanged = true;
+            }
+         }
+         if (typeof imported.captionEnabled === "boolean") {
+            if (imported.captionEnabled !== settings.captionEnabled) {
+               settings.captionEnabled = imported.captionEnabled;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
+         if (typeof imported.captionPresetIndex === "number") {
+            const val = parseSafeNumber(imported.captionPresetIndex, settings.captionPresetIndex, 0, 100, true);
+            if (val !== settings.captionPresetIndex) {
+               settings.captionPresetIndex = val;
+               resetVideoTracking();
+               settingsChanged = true;
+            }
+         }
          if (typeof imported.videoConsistency === "string") {
             const val = imported.videoConsistency.toUpperCase();
             if (val !== settings.videoConsistency) {
@@ -1903,6 +2824,15 @@ server.on("connection", (connection) => {
          "requestMediaProcesses",
       ];
 
+      // Receive push-on-change updates for large Censor Extras (Word Wall, Captions)
+      connection.on("message", "censorExtrasUpdate", ({ extras }) => {
+         if (extras && typeof extras === "object") {
+            Object.assign(cachedCensorExtras, extras);
+            resetExtrasVideoCaches();
+            console.log("[AutoCrop Plugin] Updated cached Censor Extras:", Object.keys(extras));
+         }
+      });
+
       let isSubscribed = false;
       const subscribeAllHooks = async () => {
          if (isSubscribed) return;
@@ -1911,6 +2841,7 @@ server.on("connection", (connection) => {
             onlyIfObjectsDetected: true,
             timeout: settings.hookTimeout,
             targets: ["image", "video"],
+            extras: ["wordWall", "caption"],
             onlyWhenModeActive: {
                image: false,
                video: true,
@@ -1960,14 +2891,15 @@ server.on("connection", (connection) => {
             ))
          );
 
-         console.log("\n=================== [AutoCrop Hook Request] ===================");
-         console.log(`[DEBUG] Stage: "${stage}", Dimensions: ${width}x${height}, isVideo: ${isVideo}, URL: "${url || 'none'}"`);
-         console.log(`[DEBUG] Censor Objects passed (count: ${objects?.length ?? 0}):`, objects);
-         console.log(`[DEBUG] Metadata passed:`, metadata);
-         console.log(`[DEBUG] Current Active Plugin Filters:`, settings.selectedBodyParts);
-
          const harvestObjects = metadata?.rawObjects || objects || [];
-         console.log(`[DEBUG] Harvest Candidates total count: ${harvestObjects.length}`);
+         if (settings.debugLogging) {
+            console.log("\n=================== [AutoCrop Hook Request] ===================");
+            console.log(`[DEBUG] Stage: "${stage}", Dimensions: ${width}x${height}, isVideo: ${isVideo}, URL: "${url || 'none'}"`);
+            console.log(`[DEBUG] Censor Objects passed (count: ${objects?.length ?? 0}):`, objects);
+            console.log(`[DEBUG] Metadata passed:`, metadata);
+            console.log(`[DEBUG] Current Active Plugin Filters:`, settings.selectedBodyParts);
+            console.log(`[DEBUG] Harvest Candidates total count: ${harvestObjects.length}`);
+         }
 
          if (stage === "before") {
             const modifiedImage = new Uint8Array(image.slice());
@@ -1975,11 +2907,15 @@ server.on("connection", (connection) => {
 
             // Step A: HARVEST CROPS into cropPool (filtered by plugin's selectedBodyParts, disabled on video frames or when minCropDimension <= 0)
             if (!isVideo && settings.minCropDimension > 0 && settings.selectedBodyParts.length > 0 && harvestObjects.length > 0) {
-               console.log(`[DEBUG Step A] Checking ${harvestObjects.length} objects against filters (minCropDimension: ${settings.minCropDimension}px)...`);
+               if (settings.debugLogging) {
+                  console.log(`[DEBUG Step A] Checking ${harvestObjects.length} objects against filters (minCropDimension: ${settings.minCropDimension}px)...`);
+               }
                for (const obj of harvestObjects) {
                   const labelStr = LABEL_NAMES[obj.label] || `LABEL_${obj.label}`;
                   const isMatch = matchesSelectedBodyParts(obj.label, settings.selectedBodyParts);
-                  console.log(`   -> Object Label #${obj.label} ("${labelStr}"), Score: ${obj.score}, Rect: [x:${obj.rect?.x}, y:${obj.rect?.y}, w:${obj.rect?.width}, h:${obj.rect?.height}] => MATCH: ${isMatch}`);
+                  if (settings.debugLogging) {
+                     console.log(`   -> Object Label #${obj.label} ("${labelStr}"), Score: ${obj.score}, Rect: [x:${obj.rect?.x}, y:${obj.rect?.y}, w:${obj.rect?.width}, h:${obj.rect?.height}] => MATCH: ${isMatch}`);
+                  }
 
                   if (isMatch) {
                      const r = obj.rect;
@@ -1996,20 +2932,28 @@ server.on("connection", (connection) => {
                      const boxH = Math.min(height - startY, Math.ceil(pxH));
 
                      if (boxW < settings.minCropDimension || boxH < settings.minCropDimension) {
-                        console.log(`      [Crop Skipped] Dimensions [${boxW}x${boxH}] are smaller than minCropDimension (${settings.minCropDimension}px)`);
+                        if (settings.debugLogging) {
+                           console.log(`      [Crop Skipped] Dimensions [${boxW}x${boxH}] are smaller than minCropDimension (${settings.minCropDimension}px)`);
+                        }
                         continue;
                      }
 
-                     console.log(`      [Crop Region] Computed Box: [startX: ${startX}, startY: ${startY}, w: ${boxW}, h: ${boxH}]`);
+                     if (settings.debugLogging) {
+                        console.log(`      [Crop Region] Computed Box: [startX: ${startX}, startY: ${startY}, w: ${boxW}, h: ${boxH}]`);
+                     }
 
                      const crop = cropImageRegion(image, width, height, startX, startY, boxW, boxH, settings.maxCropDimension, settings.minCropDimension, labelStr);
                      if (crop && crop.pixels.length > 0) {
                         if (settings.storageMode === "DISK") {
                            crop.filePath = saveCropToDisk(crop, obj.label);
-                           console.log(`      [Disk Save] Saved to file: ${crop.filePath}`);
+                           if (settings.debugLogging) {
+                              console.log(`      [Disk Save] Saved to file: ${crop.filePath}`);
+                           }
                         }
 
-                        console.log(`      [Harvest SUCCESS] Added crop to pool! Current pool size: ${cropPool.length + 1}`);
+                        if (settings.debugLogging) {
+                           console.log(`      [Harvest SUCCESS] Added crop to pool! Current pool size: ${cropPool.length + 1}`);
+                        }
                         cropPool.push(crop);
                         newCropsHarvested++;
 
@@ -2022,7 +2966,7 @@ server.on("connection", (connection) => {
                               } catch (e) {}
                            }
                         }
-                     } else {
+                     } else if (settings.debugLogging) {
                         console.warn(`      [Crop WARNING] cropImageRegion returned null or empty pixels!`);
                      }
                   }
@@ -2031,14 +2975,16 @@ server.on("connection", (connection) => {
                if (newCropsHarvested > 0) {
                   connection.sendMessage("setPluginConfiguration", { configuration: buildConfiguration() }).catch(() => {});
                }
-            } else if (settings.selectedBodyParts.length === 0) {
-               console.log(`[DEBUG Step A] Skipping crop harvesting because no body parts are selected.`);
-            } else if (settings.minCropDimension <= 0) {
-               console.log(`[DEBUG Step A] Skipping crop harvesting because Minimum Crop Pixel Dimension is set to 0 (collecting disabled).`);
-            } else if (isVideo) {
-               console.log(`[DEBUG Step A] Skipping harvest because frame was detected as video.`);
-            } else {
-               console.log(`[DEBUG Step A] No harvest objects available.`);
+            } else if (settings.debugLogging) {
+               if (settings.selectedBodyParts.length === 0) {
+                  console.log(`[DEBUG Step A] Skipping crop harvesting because no body parts are selected.`);
+               } else if (settings.minCropDimension <= 0) {
+                  console.log(`[DEBUG Step A] Skipping crop harvesting because Minimum Crop Pixel Dimension is set to 0 (collecting disabled).`);
+               } else if (isVideo) {
+                  console.log(`[DEBUG Step A] Skipping harvest because frame was detected as video.`);
+               } else {
+                  console.log(`[DEBUG Step A] No harvest objects available.`);
+               }
             }
 
             // Step B: CENSOR ALL ACTIVE BOXES passed by PuryFirefox extension!
@@ -2046,11 +2992,15 @@ server.on("connection", (connection) => {
                metadata?.censorName === "autocrop" ||
                metadata?.censorName === "mixed" ||
                metadata?.targetPluginId === "autocrop";
-            console.log(`[DEBUG Step B] Active censorName: "${metadata?.censorName}", isAutoCropActive: ${isAutoCropActive}`);
+            if (settings.debugLogging) {
+               console.log(`[DEBUG Step B] Active censorName: "${metadata?.censorName}", isAutoCropActive: ${isAutoCropActive}`);
+            }
 
             if (!isAutoCropActive) {
-               console.log(`[DEBUG Step B] AutoCrop mode not active (active: ${metadata?.censorName}). Skipping image replacement, letting PuryFi handle internal censoring.`);
-               console.log("===============================================================\n");
+               if (settings.debugLogging) {
+                  console.log(`[DEBUG Step B] AutoCrop mode not active (active: ${metadata?.censorName}). Skipping image replacement, letting PuryFi handle internal censoring.`);
+                  console.log("===============================================================\n");
+               }
                return { type: "pass" };
             }
 
@@ -2094,7 +3044,9 @@ server.on("connection", (connection) => {
             const shadowColorRgba = hexToRgba(effectiveShadowColor);
             const hasShadow = (pixelShadowSize > 0 || pixelShadowOffsetX !== 0 || pixelShadowOffsetY !== 0 || pixelShadowBlur > 0) && shadowColorRgba.a > 0;
 
-            console.log(`[DEBUG Step B] Censoring ${censorObjects.length} active extension boxes (scale: ${censorScale}x, shape: ${effectiveShape}, rounding: ${effectiveRounding}%, feathering: ${effectiveFeathering}%, border: ${effectiveBorderWidth}px, shadow: ${effectiveShadowSize}px, blur: ${effectiveShadowBlur}px)...`);
+            if (settings.debugLogging) {
+               console.log(`[DEBUG Step B] Censoring ${censorObjects.length} active extension boxes (scale: ${censorScale}x, shape: ${effectiveShape}, rounding: ${effectiveRounding}%, feathering: ${effectiveFeathering}%, border: ${effectiveBorderWidth}px, shadow: ${effectiveShadowSize}px, blur: ${effectiveShadowBlur}px)...`);
+            }
 
             const now = Date.now();
 
@@ -2116,6 +3068,8 @@ server.on("connection", (connection) => {
 
             const usedTrackIds = new Set<number>();
 
+            // Parse valid censor objects into pixel-space detections
+            const pixelDetections: PixelDetection[] = [];
             for (const obj of censorObjects) {
                const r = obj?.rect;
                if (
@@ -2135,7 +3089,6 @@ server.on("connection", (connection) => {
                }
 
                const isFraction = r.x <= 1.0 && r.y <= 1.0 && r.width <= 1.0 && r.height <= 1.0;
-
                const rawX = isFraction ? r.x * width : r.x;
                const rawY = isFraction ? r.y * height : r.y;
                const rawW = isFraction ? r.width * width : r.width;
@@ -2145,152 +3098,426 @@ server.on("connection", (connection) => {
                   continue;
                }
 
-               // Apply censor mode scale factor (expanding from box center)
-               const centerX = rawX + rawW / 2;
-               const centerY = rawY + rawH / 2;
+               pixelDetections.push({
+                  x: rawX,
+                  y: rawY,
+                  w: rawW,
+                  h: rawH,
+                  label: obj.label,
+                  score: typeof obj.score === "number" ? obj.score : 1.0,
+               });
+            }
 
-               let baseW = rawW;
-               let baseH = rawH;
+            // Apply PuryFi Clustering when enabled both globally in extension and locally in AutoCrop
+            const activeClusterPreset = getActiveClusteringPreset(metadata);
+            const renderTargets: CensorRenderTarget[] = [];
 
-               if (effectiveShape === "CIRCLE" || effectiveShape === "HEART") {
-                  // In PuryFi (shape.rs line 796): Circle and Heart shapes have 1:1 aspect ratio and are never squished/stretched
-                  const rwh = (rawW + rawH) / 2;
-                  baseW = rwh;
-                  baseH = rwh;
+            if (activeClusterPreset && pixelDetections.length > 0) {
+               const maxDistance = parseSafeNumber(activeClusterPreset.max_distance, 0, -1, 10);
+               const onlyMatchingContent = Boolean(activeClusterPreset.only_matching_content);
+               const useRotation = Boolean(activeClusterPreset.rotation);
+               const clusters = clusterDetections(pixelDetections, censorScale, maxDistance, onlyMatchingContent);
+               if (settings.debugLogging) {
+                  console.log(`[DEBUG Step B] Clustering active (preset: "${activeClusterPreset.name}", max_distance: ${maxDistance}, only_matching_content: ${onlyMatchingContent}, rotation: ${useRotation}): ${pixelDetections.length} boxes -> ${clusters.length} clusters`);
                }
 
-               const scaledW = baseW * censorScale;
-               const scaledH = baseH * censorScale;
-
-               const pxX = centerX - scaledW / 2;
-               const pxY = centerY - scaledH / 2;
-
-               // Expand blit bounding box by feathering pad, border, and shadow
-               const padFeatherAndBorder = Math.ceil(pixelFeathering);
-               let padLeft = padFeatherAndBorder;
-               let padRight = padFeatherAndBorder;
-               let padTop = padFeatherAndBorder;
-               let padBottom = padFeatherAndBorder;
-
-               if (hasShadow) {
-                  const shadowSpread = Math.ceil(pixelShadowSize + pixelShadowBlur);
-                  padLeft = Math.max(padLeft, Math.ceil(-pixelShadowOffsetX + shadowSpread));
-                  padRight = Math.max(padRight, Math.ceil(pixelShadowOffsetX + shadowSpread));
-                  padTop = Math.max(padTop, Math.ceil(-pixelShadowOffsetY + shadowSpread));
-                  padBottom = Math.max(padBottom, Math.ceil(pixelShadowOffsetY + shadowSpread));
+               for (const cluster of clusters) {
+                  renderTargets.push(buildClusterRenderTarget(cluster, censorScale, effectiveShape, useRotation));
                }
+            } else {
+               for (const det of pixelDetections) {
+                  renderTargets.push(buildClusterRenderTarget([det], censorScale, effectiveShape, false));
+               }
+            }
 
-               const startX = Math.max(0, Math.floor(pxX - padLeft));
-               const startY = Math.max(0, Math.floor(pxY - padTop));
-               const endX = Math.min(width, Math.ceil(pxX + scaledW + padRight));
-               const endY = Math.min(height, Math.ceil(pxY + scaledH + padBottom));
+            const activeWordWallPreset = getActiveWordWallPreset();
+            const activeCaptionPreset = getActiveCaptionPreset();
+            const reverseActive = isReverseModeActive(metadata, pixelDetections.length, harvestObjects.length);
 
-               // Find best aspect-ratio matched candidate from pool (with video stabilization if video)
-               let chosenCrop: Crop | null = null;
+            const preparedWordWall = activeWordWallPreset
+               ? prepareWordWall(
+                    activeWordWallPreset.config,
+                    width,
+                    height,
+                    isVideo,
+                    `${activeWordWallPreset.index}:${activeWordWallPreset.name}`
+                 )
+               : null;
 
-               if (isVideo && settings.videoConsistency !== "OFF") {
-                  const labelKey = normalizeLabelKey(obj.label);
+            const findCropForTarget = (targetW: number, targetH: number, candidateLabels: (number | string)[]): Crop | null => {
+               for (const lbl of candidateLabels) {
+                  const candidate = findBestCropCandidate(targetW, targetH, lbl);
+                  if (candidate) return candidate;
+               }
+               return null;
+            };
 
-                  if (settings.videoConsistency === "PER_BODY_PART") {
-                     const cached = pickedBodyPartCrops.get(labelKey);
-                     if (cached) {
-                        chosenCrop = cached.crop;
-                        cached.lastSeenTime = now;
-                     } else {
-                        chosenCrop = findBestCropCandidate(scaledW, scaledH, obj.label);
-                        if (chosenCrop) {
-                           pickedBodyPartCrops.set(labelKey, { crop: chosenCrop, lastSeenTime: now });
-                        }
-                     }
-                  } else {
-                     // TRACKING (default): spatial IoU & centroid distance matching per detection
-                     const normBox = {
-                        x: pxX / width,
-                        y: pxY / height,
-                        w: scaledW / width,
-                        h: scaledH / height,
-                     };
-
-                     let bestTrack: VideoTrack | null = null;
-                     let bestScore = -1;
-
-                     for (const track of trackedVideoCrops) {
-                        if (usedTrackIds.has(track.id)) continue;
-                        if (normalizeLabelKey(track.label) !== labelKey) continue;
-
-                        const iou = calculateIoU(normBox, track.box);
-                        const distSq = calculateDistanceSq(normBox, track.box);
-
-                        let score = -1;
-                        if (iou > 0.1) {
-                           score = 1.0 + iou;
-                        } else if (distSq < 0.09) {
-                           score = 1.0 - Math.sqrt(distSq);
-                        }
-
-                        if (score > bestScore) {
-                           bestScore = score;
-                           bestTrack = track;
-                        }
-                     }
-
-                     if (bestTrack) {
-                        usedTrackIds.add(bestTrack.id);
-                        chosenCrop = bestTrack.crop;
-                        bestTrack.box = normBox;
-                        bestTrack.lastSeenTime = now;
-                     } else {
-                        chosenCrop = findBestCropCandidate(scaledW, scaledH, obj.label);
-                        if (chosenCrop) {
-                           const newTrack: VideoTrack = {
-                              id: nextTrackId++,
-                              crop: chosenCrop,
-                              box: normBox,
-                              label: obj.label,
-                              lastSeenTime: now,
-                           };
-                           trackedVideoCrops.push(newTrack);
-                           usedTrackIds.add(newTrack.id);
-                        }
-                     }
-                  }
+            if (reverseActive) {
+               // REVERSE MODE: Fill entire canvas with a crop (+ optional Word Wall), then cut out target shapes showing original image
+               let bgCrop: Crop | null = null;
+               if (isVideo && settings.videoConsistency !== "OFF" && reverseBackgroundCrop && now - reverseBackgroundCrop.lastSeenTime <= 2500) {
+                  bgCrop = reverseBackgroundCrop.crop;
+                  reverseBackgroundCrop.lastSeenTime = now;
                } else {
-                  chosenCrop = findBestCropCandidate(scaledW, scaledH, obj.label);
+                  bgCrop = findAnyPoolCrop(width, height);
+                  if (bgCrop && isVideo && settings.videoConsistency !== "OFF") {
+                     reverseBackgroundCrop = { crop: bgCrop, lastSeenTime: now };
+                  }
                }
 
-               if (chosenCrop) {
+               if (bgCrop) {
+                  if (settings.debugLogging) {
+                     console.log(`[DEBUG Step B] Reverse Mode active (mode: ${metadata?.censorExtras?.reverseMode?.mode}). Filling full canvas (${width}x${height}) with crop "${bgCrop.id}", cutting out ${renderTargets.length} targets.`);
+                  }
+
+                  // 1. Full background crop fill
                   blitCropAspectPreserved(
                      modifiedImage,
                      width,
                      height,
-                     startX,
-                     startY,
-                     endX,
-                     endY,
-                     pxX,
-                     pxY,
-                     scaledW,
-                     scaledH,
-                     chosenCrop,
-                     effectiveShape,
-                     pixelRounding,
-                     pixelFeathering,
-                     pixelBorderW,
-                     borderColorRgba,
-                     pixelShadowSize,
-                     shadowColorRgba,
-                     pixelShadowOffsetX,
-                     pixelShadowOffsetY,
-                     pixelShadowBlur
+                     0,
+                     0,
+                     width,
+                     height,
+                     0,
+                     0,
+                     width,
+                     height,
+                     bgCrop,
+                     "RECTANGLE",
+                     0,
+                     0,
+                     0
                   );
-                  censoredCount++;
-               } else {
-                  console.log(`[DEBUG Step B] No matching crop available or allowed for box [${Math.floor(pxX)}, ${Math.floor(pxY)}, ${Math.floor(scaledW)}, ${Math.floor(scaledH)}] (label: ${obj.label}). Leaving region untouched.`);
+
+                  // 2. Optional Word Wall across full censored background
+                  if (preparedWordWall) {
+                     compositeWordWallRegion(
+                        modifiedImage,
+                        image,
+                        width,
+                        height,
+                        preparedWordWall,
+                        0,
+                        0,
+                        width,
+                        height
+                     );
+                  }
+
+                  // 3. Cut out each detected/clustered shape revealing original image (+ inner shadow & border)
+                  for (const target of renderTargets) {
+                     const scaledW = target.w;
+                     const scaledH = target.h;
+                     const centerX = target.cx;
+                     const centerY = target.cy;
+                     const theta = target.theta;
+                     const pxX = centerX - scaledW / 2;
+                     const pxY = centerY - scaledH / 2;
+
+                     const padFeather = Math.ceil(pixelFeathering) + 2;
+                     const absCos = Math.abs(Math.cos(theta));
+                     const absSin = Math.abs(Math.sin(theta));
+                     const bbW = scaledW * absCos + scaledH * absSin;
+                     const bbH = scaledW * absSin + scaledH * absCos;
+                     const bbX = centerX - bbW / 2;
+                     const bbY = centerY - bbH / 2;
+
+                     const startX = Math.max(0, Math.floor(bbX - padFeather));
+                     const startY = Math.max(0, Math.floor(bbY - padFeather));
+                     const endX = Math.min(width, Math.ceil(bbX + bbW + padFeather));
+                     const endY = Math.min(height, Math.ceil(bbY + bbH + padFeather));
+
+                     cutoutReverseShape(
+                        modifiedImage,
+                        image,
+                        width,
+                        height,
+                        startX,
+                        startY,
+                        endX,
+                        endY,
+                        pxX,
+                        pxY,
+                        scaledW,
+                        scaledH,
+                        effectiveShape,
+                        pixelRounding,
+                        pixelFeathering,
+                        pixelBorderW,
+                        borderColorRgba,
+                        pixelShadowSize,
+                        shadowColorRgba,
+                        pixelShadowOffsetX,
+                        pixelShadowOffsetY,
+                        pixelShadowBlur,
+                        theta
+                     );
+                  }
+                  censoredCount = 1;
+               } else if (settings.debugLogging) {
+                  console.log(`[DEBUG Step B] Reverse Mode active, but crop pool is empty. Leaving image untouched.`);
+               }
+            } else {
+               // NORMAL MODE
+               const usedCaptionKeys = new Set<string>();
+
+               for (const target of renderTargets) {
+                  const scaledW = target.w;
+                  const scaledH = target.h;
+                  const centerX = target.cx;
+                  const centerY = target.cy;
+                  const theta = target.theta;
+                  const pxX = centerX - scaledW / 2;
+                  const pxY = centerY - scaledH / 2;
+
+                  // Expand blit bounding box by feathering pad, border, and shadow (accounting for rotation)
+                  const padFeatherAndBorder = Math.ceil(pixelFeathering);
+                  let padLeft = padFeatherAndBorder;
+                  let padRight = padFeatherAndBorder;
+                  let padTop = padFeatherAndBorder;
+                  let padBottom = padFeatherAndBorder;
+
+                  if (hasShadow) {
+                     const shadowSpread = Math.ceil(pixelShadowSize + pixelShadowBlur);
+                     padLeft = Math.max(padLeft, Math.ceil(-pixelShadowOffsetX + shadowSpread));
+                     padRight = Math.max(padRight, Math.ceil(pixelShadowOffsetX + shadowSpread));
+                     padTop = Math.max(padTop, Math.ceil(-pixelShadowOffsetY + shadowSpread));
+                     padBottom = Math.max(padBottom, Math.ceil(pixelShadowOffsetY + shadowSpread));
+                  }
+
+                  const absCos = Math.abs(Math.cos(theta));
+                  const absSin = Math.abs(Math.sin(theta));
+                  const bbW = scaledW * absCos + scaledH * absSin;
+                  const bbH = scaledW * absSin + scaledH * absCos;
+                  const bbX = centerX - bbW / 2;
+                  const bbY = centerY - bbH / 2;
+
+                  const startX = Math.max(0, Math.floor(bbX - padLeft));
+                  const startY = Math.max(0, Math.floor(bbY - padTop));
+                  const endX = Math.min(width, Math.ceil(bbX + bbW + padRight));
+                  const endY = Math.min(height, Math.ceil(bbY + bbH + padBottom));
+
+                  // Find best aspect-ratio matched candidate from pool (with video stabilization if video)
+                  let chosenCrop: Crop | null = null;
+                  let matchedTrack: VideoTrack | null = null;
+
+                  if (isVideo && settings.videoConsistency !== "OFF") {
+                     const labelKey = normalizeLabelKey(target.primaryLabel);
+
+                     if (settings.videoConsistency === "PER_BODY_PART") {
+                        const cached = pickedBodyPartCrops.get(labelKey);
+                        if (cached) {
+                           chosenCrop = cached.crop;
+                           cached.lastSeenTime = now;
+                        } else {
+                           chosenCrop = findCropForTarget(scaledW, scaledH, target.candidateLabels);
+                           if (chosenCrop) {
+                              pickedBodyPartCrops.set(labelKey, { crop: chosenCrop, lastSeenTime: now });
+                           }
+                        }
+                     } else {
+                        // TRACKING (default): spatial IoU & centroid distance matching per detection/cluster
+                        const normBox = {
+                           x: bbX / width,
+                           y: bbY / height,
+                           w: bbW / width,
+                           h: bbH / height,
+                        };
+
+                        let bestTrack: VideoTrack | null = null;
+                        let bestScore = -1;
+
+                        for (const track of trackedVideoCrops) {
+                           if (usedTrackIds.has(track.id)) continue;
+                           if (normalizeLabelKey(track.label) !== labelKey) continue;
+
+                           const iou = calculateIoU(normBox, track.box);
+                           const distSq = calculateDistanceSq(normBox, track.box);
+
+                           let score = -1;
+                           if (iou > 0.1) {
+                              score = 1.0 + iou;
+                           } else if (distSq < 0.09) {
+                              score = 1.0 - Math.sqrt(distSq);
+                           }
+
+                           if (score > bestScore) {
+                              bestScore = score;
+                              bestTrack = track;
+                           }
+                        }
+
+                        if (bestTrack) {
+                           usedTrackIds.add(bestTrack.id);
+                           chosenCrop = bestTrack.crop;
+                           bestTrack.box = normBox;
+                           bestTrack.lastSeenTime = now;
+                           matchedTrack = bestTrack;
+                        } else {
+                           chosenCrop = findCropForTarget(scaledW, scaledH, target.candidateLabels);
+                           if (chosenCrop) {
+                              const newTrack: VideoTrack = {
+                                 id: nextTrackId++,
+                                 crop: chosenCrop,
+                                 box: normBox,
+                                 label: target.primaryLabel,
+                                 lastSeenTime: now,
+                              };
+                              trackedVideoCrops.push(newTrack);
+                              usedTrackIds.add(newTrack.id);
+                              matchedTrack = newTrack;
+                           }
+                        }
+                     }
+                  } else {
+                     chosenCrop = findCropForTarget(scaledW, scaledH, target.candidateLabels);
+                  }
+
+                  if (chosenCrop) {
+                     const hasTextOverlay = Boolean(preparedWordWall || activeCaptionPreset);
+
+                     // 1. Shadow + Crop Fill (defer border when text overlays are drawn so border stays crisp on top)
+                     blitCropAspectPreserved(
+                        modifiedImage,
+                        width,
+                        height,
+                        startX,
+                        startY,
+                        endX,
+                        endY,
+                        pxX,
+                        pxY,
+                        scaledW,
+                        scaledH,
+                        chosenCrop,
+                        effectiveShape,
+                        pixelRounding,
+                        pixelFeathering,
+                        hasTextOverlay ? 0 : pixelBorderW,
+                        borderColorRgba,
+                        pixelShadowSize,
+                        shadowColorRgba,
+                        pixelShadowOffsetX,
+                        pixelShadowOffsetY,
+                        pixelShadowBlur,
+                        theta
+                     );
+
+                     // 2. Optional Word Wall clipped to the target shape (with feathering & rotation)
+                     if (preparedWordWall) {
+                        const isRot = Math.abs(theta) > 1e-4;
+                        const cosT = isRot ? Math.cos(theta) : 1;
+                        const sinT = isRot ? Math.sin(theta) : 0;
+                        const halfW = scaledW / 2;
+                        const halfH = scaledH / 2;
+                        const wwStartX = Math.max(0, Math.floor(bbX - padFeatherAndBorder));
+                        const wwStartY = Math.max(0, Math.floor(bbY - padFeatherAndBorder));
+                        const wwEndX = Math.min(width, Math.ceil(bbX + bbW + padFeatherAndBorder));
+                        const wwEndY = Math.min(height, Math.ceil(bbY + bbH + padFeatherAndBorder));
+
+                        compositeWordWallRegion(
+                           modifiedImage,
+                           image,
+                           width,
+                           height,
+                           preparedWordWall,
+                           wwStartX,
+                           wwStartY,
+                           wwEndX,
+                           wwEndY,
+                           (dstX, dstY) => {
+                              let relX: number;
+                              let relY: number;
+                              if (isRot) {
+                                 const dx = dstX - centerX;
+                                 const dy = dstY - centerY;
+                                 relX = dx * cosT + dy * sinT + halfW;
+                                 relY = -dx * sinT + dy * cosT + halfH;
+                              } else {
+                                 relX = dstX - pxX;
+                                 relY = dstY - pxY;
+                              }
+                              const dist = computeShapeDistance(relX, relY, 0, 0, scaledW, scaledH, effectiveShape, pixelRounding);
+                              return computeHermiteFade(dist, pixelFeathering);
+                           }
+                        );
+                     }
+
+                     // 3. Optional Caption centered & rotated inside the target box
+                     if (activeCaptionPreset) {
+                        let captionText = matchedTrack?.captionText;
+                        if (!captionText) {
+                           const labelIdx = getLabelNumericIndex(target.primaryLabel);
+                           const picked = pickCaptionTextForTarget(
+                              activeCaptionPreset.config,
+                              labelIdx,
+                              scaledW,
+                              scaledH,
+                              usedCaptionKeys
+                           );
+                           if (picked) {
+                              captionText = picked.text;
+                              if (matchedTrack) {
+                                 matchedTrack.captionText = captionText;
+                              }
+                           }
+                        }
+                        if (captionText) {
+                           compositeCaptionForTarget(
+                              modifiedImage,
+                              image,
+                              width,
+                              height,
+                              activeCaptionPreset.config,
+                              captionText,
+                              centerX,
+                              centerY,
+                              scaledW,
+                              scaledH,
+                              theta
+                           );
+                        }
+                     }
+
+                     // 4. Border on top of Fill + Word Wall + Caption
+                     if (hasTextOverlay && pixelBorderW > 0) {
+                        const bStartX = Math.max(0, Math.floor(bbX - padFeatherAndBorder));
+                        const bStartY = Math.max(0, Math.floor(bbY - padFeatherAndBorder));
+                        const bEndX = Math.min(width, Math.ceil(bbX + bbW + padFeatherAndBorder));
+                        const bEndY = Math.min(height, Math.ceil(bbY + bbH + padFeatherAndBorder));
+                        drawShapeBorderOnly(
+                           modifiedImage,
+                           width,
+                           height,
+                           bStartX,
+                           bStartY,
+                           bEndX,
+                           bEndY,
+                           pxX,
+                           pxY,
+                           scaledW,
+                           scaledH,
+                           effectiveShape,
+                           pixelRounding,
+                           pixelFeathering,
+                           pixelBorderW,
+                           borderColorRgba,
+                           theta
+                        );
+                     }
+
+                     censoredCount++;
+                  } else if (settings.debugLogging) {
+                     console.log(`[DEBUG Step B] No matching crop available or allowed for box [${Math.floor(pxX)}, ${Math.floor(pxY)}, ${Math.floor(scaledW)}, ${Math.floor(scaledH)}] (label: ${target.primaryLabel}). Leaving region untouched.`);
+                  }
                }
             }
 
-            console.log(`[DEBUG Step B] Finished processing ${censorObjects.length} boxes (${censoredCount} censored with crops). Returning ok with skipInternalCensoring: true.`);
-            console.log("===============================================================\n");
+            if (settings.debugLogging) {
+               console.log(`[DEBUG Step B] Finished processing ${renderTargets.length} targets (${censorObjects.length} raw boxes, ${censoredCount} censored with crops). Returning ok with skipInternalCensoring: true.`);
+               console.log("===============================================================\n");
+            }
             return {
                type: "ok",
                image: modifiedImage,

@@ -12,7 +12,8 @@
       "package": "node scripts/package.mjs"
    },
    "dependencies": {
-      "@pury-fi/plugin-sdk": "file:../PuryFi-Plugin-SDK",
+      "@napi-rs/canvas": "^1.2.1",
+      "@pury-fi/plugin-sdk": "github:pury-fi/PuryFi-Plugin-SDK#media-censoring",
       "ws": "^8.18.0"
    },
    "devDependencies": {

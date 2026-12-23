@@ -31,7 +31,7 @@ AutoCrop is an automated body part crop-harvesting and contextual replacement pl
 
 ### 1. Repository Clone
 ```bash
-git clone https://github.com/Number0131/AutoCrop.git
+git clone https://github.com/pury-fi/AutoCrop.git
 cd AutoCrop
 ```
 
@@ -39,6 +39,9 @@ cd AutoCrop
 ```bash
 npm install
 ```
+> During the SDK beta, `@pury-fi/plugin-sdk` is installed directly from GitHub (`media-censoring` branch) and built automatically by `npm install` — you do not need to clone or build `PuryFi-Plugin-SDK` separately.
+>
+> *(For local SDK development against an unpushed sibling checkout, run `npm link ../PuryFi-Plugin-SDK`.)*
 
 ### 3. TypeScript Compilation
 ```bash
@@ -72,6 +75,7 @@ Runtime settings are persisted in `config.json` and `data/settings.json`:
 |---|---|---|---|
 | `port` | `number` | `8080` | Local WebSocket server port |
 | `hookTimeout` | `number` | `10000` | Media hook processing timeout in milliseconds |
+| `debugLogging` | `boolean` | `false` | Enable verbose per-image/per-frame hook debug logging in the console |
 | `storageMode` | `string` | `"DISK"` | Storage backend for harvested crops (`DISK` or `MEMORY`) |
 | `maxPoolSize` | `number` | `10000` | Maximum number of crops retained in the storage pool |
 | `maxCropDimension` | `number` | `512` | Maximum crop dimension in pixels |

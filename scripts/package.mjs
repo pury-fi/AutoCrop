@@ -64,8 +64,11 @@ try {
     }
   }
 
-  // Copy dist/
+  // Copy dist/ and bundled assets/ (fonts)
   copyRecursive(path.resolve(rootDir, "dist"), path.resolve(stagingDir, "dist"));
+  if (fs.existsSync(path.resolve(rootDir, "assets"))) {
+    copyRecursive(path.resolve(rootDir, "assets"), path.resolve(stagingDir, "assets"));
+  }
 
   // Prepare sanitized package.json for production distribution
   const pkgRaw = fs.readFileSync(path.resolve(rootDir, "package.json"), "utf-8");
@@ -82,6 +85,7 @@ try {
     },
     dependencies: {
       "@pury-fi/plugin-sdk": "^1.0.0",
+      "@napi-rs/canvas": pkg.dependencies?.["@napi-rs/canvas"] || "^0.1.0",
       ws: pkg.dependencies?.ws || "^8.18.0",
     },
   };
@@ -96,6 +100,12 @@ try {
   const wsSrc = path.resolve(rootDir, "node_modules", "ws");
   if (fs.existsSync(wsSrc)) {
     copyRecursive(wsSrc, path.resolve(stagedNm, "ws"));
+  }
+
+  // 2. @napi-rs (canvas + platform native bindings)
+  const napiRsSrc = path.resolve(rootDir, "node_modules", "@napi-rs");
+  if (fs.existsSync(napiRsSrc)) {
+    copyRecursive(napiRsSrc, path.resolve(stagedNm, "@napi-rs"));
   }
 
   // 2. @pury-fi/plugin-sdk (only dist and package.json)

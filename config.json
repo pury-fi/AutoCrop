@@ -16,62 +16,35 @@
 //   censorFeathering: 0 (%)
 //   borderWidth: 0 (px)
 //   borderColor: "#FFFFFF" (hex)
+//   clusterEnabled: false (use PuryFi Clustering when globally active)
+//   clusterPresetIndex: 0 (index of the PuryFi Clustering preset)
+//   wordWallEnabled: false (use PuryFi Word Wall when globally active)
+//   wordWallPresetIndex: 0 (index of the PuryFi Word Wall preset)
+//   captionEnabled: false (use PuryFi Captions when globally active)
+//   captionPresetIndex: 0 (index of the PuryFi Caption preset)
 //   videoConsistency: "TRACKING" | "PER_BODY_PART" | "OFF"
 //   hookTimeout: 10000 (ms timeout for frame/image processing)
+//   debugLogging: false (enable verbose per-frame/image hook debug logs)
 // =============================================================================
 {
   "port": 8080,
   "hookTimeout": 10000,
+  "debugLogging": false,
   "selectedBodyParts": [
     "MALEGENITALIAEXPOSED",
-    "MALEGENITALIACOVERED",
-    "FEMALEBREASTEXPOSED",
-    "FEMALEBREASTCOVERED"
+    "MALEGENITALIACOVERED"
   ],
   "storageMode": "DISK",
   "maxPoolSize": 10000,
   "minCropDimension": 80,
   "maxCropDimension": 512,
   "censorMapping": {
-    "FEMALEBREASTEXPOSED": [
-      "FEMALEBREASTCOVERED"
-    ],
-    "NIPPLEEXPOSED": [
-      "NIPPLECOVERED"
-    ],
-    "FEMALEGENITALIAEXPOSED": [
-      "FEMALEGENITALIACOVERED"
-    ],
-    "MALEGENITALIAEXPOSED": [
-      "MALEGENITALIACOVERED"
-    ],
-    "BUTTOCKSEXPOSED": [
-      "BUTTOCKSCOVERED"
-    ],
-    "TUMMYEXPOSED": [
-      "TUMMYCOVERED"
-    ],
-    "ANUSEXPOSED": [
-      "ANUSCOVERED"
-    ],
-    "MALEBREASTEXPOSED": [
-      "MALEBREASTCOVERED"
-    ],
-    "HANDEXPOSED": [
-      "HANDCOVERED"
-    ],
-    "FEETEXPOSED": [
-      "FEETCOVERED"
-    ],
-    "ARMPITSEXPOSED": [
-      "ARMPITSCOVERED"
-    ],
     "DEFAULT": [
-      ""
+      "*"
     ]
   },
   "censorShape": "RECTANGLE",
-  "censorScale": 1.0,
+  "censorScale": 1,
   "censorRounding": 0,
   "censorFeathering": 0,
   "borderWidth": 0,
@@ -81,5 +54,11 @@
   "shadowOffsetX": 0,
   "shadowOffsetY": 0,
   "shadowBlur": 0,
+  "clusterEnabled": true,
+  "clusterPresetIndex": 0,
+  "wordWallEnabled": false,
+  "wordWallPresetIndex": 0,
+  "captionEnabled": false,
+  "captionPresetIndex": 0,
   "videoConsistency": "TRACKING"
 }
